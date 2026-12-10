@@ -19,6 +19,7 @@ from black2_adapter import FIXED_ROOT as BLACK2_FIXED_ROOT
 from black2_adapter import Black2Adapter
 from hdd_baseline import HierarchicalDeltaDebugger as HDDBaselineDebugger
 from hdd_algorithm import HDDResult, HierarchicalDeltaDebugger
+from parser_wdd import PythonParserWeightedDeltaDebugger
 from line_localization import LineCoverageRecord as WeightedLineCoverageRecord
 from line_localization import collect_line_coverage, test_cases_from_hdd_result
 from line_localization_baseline import collect_line_coverage as collect_line_coverage_baseline
@@ -26,6 +27,16 @@ from line_localization_baseline import LineCoverageRecord as BaselineLineCoverag
 from line_localization_baseline import test_cases_from_hdd_result as test_cases_from_hdd_result_baseline
 from sbfl_baseline import rank_lines as rank_lines_baseline
 from sbfl_score import rank_lines, render_report
+from execution_records import (
+    CandidateEvaluation,
+    ExecutionRecord,
+    Outcome,
+    RecordingOracle,
+    SourceLocation,
+    build_execution_records,
+    write_execution_records_jsonl,
+)
+from local_adapter import LocalDifferentialAdapter
 
 
 FORMULA_SPECS: List[Tuple[str, str]] = [
@@ -107,8 +118,106 @@ def build_black2_oracle(
 
     def oracle(candidate: Any) -> bool:
         return adapter.oracle(_candidate_to_source(candidate))
-
+        
     return oracle, adapter
+
+
+def collect_local_hdd_execution_records(
+    structured_input: Any,
+    program_path: str,
+    reference_path: str,
+    entry_function: str = "run",
+    weighting: str = "subtree_size",
+    records_output_path: Optional[str] = None,
+) -> Tuple[HDDResult, Tuple[ExecutionRecord, ...]]:
+    """Run HDD once while collecting canonical local execution records."""
+
+    adapter = LocalDifferentialAdapter(
+        buggy_program=program_path,
+        fixed_program=reference_path,
+        entry_function=entry_function,
+    )
+    oracle = RecordingOracle(adapter.evaluate)
+    debugger = HierarchicalDeltaDebugger(oracle=oracle, weighting=weighting)
+    result = debugger.reduce(structured_input)
+    records = build_execution_records(result, oracle.observations)
+    if records_output_path is not None:
+        write_execution_records_jsonl(records, records_output_path)
+    return result, records
+
+
+def collect_black2_hdd_execution_records(
+    structured_input: Any,
+    buggy_root: Optional[str] = None,
+    fixed_root: Optional[str] = None,
+    timeout: int = 30,
+    weighting: str = "subtree_size",
+    records_output_path: Optional[str] = None,
+) -> Tuple[HDDResult, Tuple[ExecutionRecord, ...]]:
+    """Run Black HDD once; oracle outcome and coverage share one execution."""
+
+    adapter = Black2Adapter(
+        buggy_root=buggy_root or BLACK2_BUGGY_ROOT,
+        fixed_root=fixed_root or BLACK2_FIXED_ROOT,
+        timeout=timeout,
+        collect_coverage=True,
+    )
+
+    def evaluator(candidate: Any) -> CandidateEvaluation:
+        result = adapter.evaluate(_candidate_to_source(candidate))
+        return CandidateEvaluation(
+            outcome=Outcome(result.outcome),
+            coverage=frozenset(
+                SourceLocation(filename, line)
+                for filename, line in result.coverage
+            ),
+            structurally_valid=result.structurally_valid,
+            semantically_valid=result.semantically_valid,
+            runtime_ms=result.runtime_ms,
+        )
+
+    oracle = RecordingOracle(evaluator, serializer=_candidate_to_source)
+    debugger = HierarchicalDeltaDebugger(oracle=oracle, weighting=weighting)
+    result = debugger.reduce(structured_input)
+    records = build_execution_records(result, oracle.observations)
+    if records_output_path is not None:
+        write_execution_records_jsonl(records, records_output_path)
+    return result, records
+
+
+def collect_black2_parser_wdd_execution_records(
+    source: str,
+    buggy_root: Optional[str] = None,
+    fixed_root: Optional[str] = None,
+    timeout: int = 30,
+    records_output_path: Optional[str] = None,
+) -> Tuple[HDDResult, Tuple[ExecutionRecord, ...]]:
+    """Run parser-preserving WDD/HDD on a Python source program once."""
+
+    adapter = Black2Adapter(
+        buggy_root=buggy_root or BLACK2_BUGGY_ROOT,
+        fixed_root=fixed_root or BLACK2_FIXED_ROOT,
+        timeout=timeout,
+        collect_coverage=True,
+    )
+
+    def evaluator(candidate: str) -> CandidateEvaluation:
+        result = adapter.evaluate(candidate)
+        return CandidateEvaluation(
+            outcome=Outcome(result.outcome),
+            coverage=frozenset(SourceLocation(filename, line) for filename, line in result.coverage),
+            structurally_valid=result.structurally_valid,
+            semantically_valid=result.semantically_valid,
+            runtime_ms=result.runtime_ms,
+        )
+
+    oracle = RecordingOracle(evaluator, serializer=lambda candidate: candidate)
+    debugger = PythonParserWeightedDeltaDebugger(oracle=oracle)
+    result = debugger.reduce(source)
+    records = build_execution_records(result, oracle.observations)
+    if records_output_path is not None:
+        write_execution_records_jsonl(records, records_output_path)
+    return result, records
 
 
 def _evaluate_black2_test_cases(
@@ -213,6 +322,7 @@ def _run_weighted_and_baseline(
 
 def _run_black2_weighted_and_baseline(
     structured_input: Any,
+    source: Optional[str],
     seed_path: str,
     buggy_root: Optional[str],
     fixed_root: Optional[str],
@@ -229,8 +339,10 @@ def _run_black2_weighted_and_baseline(
         collect_coverage=collect_coverage,
     )
 
-    weighted_debugger = HierarchicalDeltaDebugger(oracle=oracle, weighting="subtree_size")
-    weighted_result = weighted_debugger.reduce(structured_input)
+    # Source benchmarks use the parser reducer.  The line-list representation
+    # remains solely for the legacy, deliberately non-parser baseline.
+    weighted_debugger = PythonParserWeightedDeltaDebugger(oracle=oracle)
+    weighted_result = weighted_debugger.reduce(source if source is not None else _candidate_to_source(structured_input))
     weighted_cases = test_cases_from_hdd_result(weighted_result, weighted_debugger)
     weighted_coverage = _evaluate_black2_test_cases(adapter, weighted_cases, weighted=True)
     weighted_ranking = rank_lines(weighted_coverage, formula=formula_name, normalize=True)
@@ -290,6 +402,39 @@ def _load_structured_input(input_path: Optional[str], input_json: Optional[str])
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Run the HDD-LOC pipeline on a buggy/fixed program pair.")
+    parser.add_argument(
+        "--cases",
+        default=None,
+        help="Comma-separated BugsInPy cases; default with no legacy inputs is every selected case.",
+    )
+    parser.add_argument(
+        "--results-dir",
+        default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "benchmark_results"),
+        help="Directory for all-bugs execution records and analytical reports.",
+    )
+    parser.add_argument(
+        "--partitions",
+        default=None,
+        help=(
+            "Comma-separated minimizers: baseline_hdd, weighted_hdd, ddmin_loc, hdd_ddmin_loc; "
+            "default is all four."
+        ),
+    )
+    parser.add_argument("--case-timeout", type=int, default=30)
+    parser.add_argument(
+        "--ddmin-time-limit",
+        type=float,
+        default=15 * 60,
+        help=(
+            "DDMin-LOC wall-clock limit per bug in seconds; default 900 "
+            "matches the paper's 15-minute evaluation budget."
+        ),
+    )
+    parser.add_argument(
+        "--reuse-execution-records",
+        action="store_true",
+        help="Regenerate reports from existing JSONL records without rerunning HDD.",
+    )
     parser.add_argument("--buggy-program", default=None, help="Path to the buggy program for the local Python pipeline.")
     parser.add_argument("--fixed-program", default=None, help="Path to the fixed program for the local Python pipeline.")
     parser.add_argument("--black2-seed-file", default=None, help="Path to a Black2 source file to reduce inside BugsInPy.")
@@ -307,12 +452,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     comparison_rows: List[Dict[str, Any]] = []
     if args.black2_seed_file:
         with open(args.black2_seed_file, "r", encoding="utf-8") as f:
-            structured_input = _black2_source_to_structured_input(f.read())
+            source = f.read()
+            structured_input = _black2_source_to_structured_input(source)
 
         for formula_label, formula_name in FORMULA_SPECS:
             comparison_rows.extend(
                 _run_black2_weighted_and_baseline(
                     structured_input=structured_input,
+                    source=source,
                     seed_path=args.black2_seed_file,
                     buggy_root=args.black2_buggy_root,
                     fixed_root=args.black2_fixed_root,
@@ -323,9 +470,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     faulty_lines=faulty_lines,
                 )
             )
-    else:
+    elif args.buggy_program or args.fixed_program:
         if not args.buggy_program or not args.fixed_program:
-            raise SystemExit("Provide --black2-seed-file or both --buggy-program and --fixed-program.")
+            raise SystemExit("Provide both --buggy-program and --fixed-program.")
         structured_input = _load_structured_input(args.input_file, args.input_json)
         for formula_label, formula_name in FORMULA_SPECS:
             comparison_rows.extend(
@@ -339,6 +486,27 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     faulty_lines=faulty_lines,
                 )
             )
+    else:
+        from benchmark_suite import run_selected_benchmarks
+
+        case_keys = None
+        if args.cases:
+            case_keys = tuple(part.strip() for part in args.cases.split(",") if part.strip())
+        partitions = None
+        if args.partitions:
+            partitions = tuple(
+                part.strip() for part in args.partitions.split(",") if part.strip()
+            )
+        output = run_selected_benchmarks(
+            case_keys=case_keys,
+            partitions=partitions,
+            results_dir=args.results_dir,
+            timeout=args.case_timeout,
+            ddmin_time_limit_seconds=args.ddmin_time_limit,
+            reuse_execution_records=args.reuse_execution_records,
+        )
+        print(f"Wrote all-bugs HDD-LOC reports to {output}")
+        return 0
 
     fieldnames = [
         "Program",

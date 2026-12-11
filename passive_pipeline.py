@@ -38,6 +38,7 @@ def analyze_execution_records(
     formulas: Sequence[str] = ("ochiai", "jaccard", "tarantula", "dstar2"),
     budgets: Sequence[Optional[int]] = DEFAULT_EXECUTION_BUDGETS,
     evidence_weighting: EvidenceWeighting = "inverse_hdd",
+    include_deduplicated: bool = True,
 ) -> Tuple[PassiveAnalysis, ...]:
     """Rank observed spectra without mutating the underlying executions."""
 
@@ -54,9 +55,9 @@ def analyze_execution_records(
             deduplicate=True,
             budget=budget,
             weighting=evidence_weighting,
-        )
+        ) if include_deduplicated else ()
         raw_spectra = aggregate_observed_spectrum(raw_evidence)
-        deduplicated_spectra = aggregate_observed_spectrum(deduplicated)
+        deduplicated_spectra = aggregate_observed_spectrum(deduplicated) if include_deduplicated else {}
         original_count = len(records) if budget is None else min(budget, len(records))
 
         for formula in formulas:
@@ -71,7 +72,7 @@ def analyze_execution_records(
                     raw_ranking=tuple(rank_observed_spectrum(raw_spectra, formula)),
                     deduplicated_raw_ranking=tuple(
                         rank_observed_spectrum(deduplicated_spectra, formula)
-                    ),
+                    ) if include_deduplicated else (),
                 )
             )
     return tuple(analyses)

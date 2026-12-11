@@ -37,3 +37,17 @@ def test_hdd_ddmin_loc_keeps_hdd_tree_reduction_for_nested_input():
     assert result.minimal_failing_input == [[2]]
     assert result.nodes
     assert any(record.trial_depth is not None for record in result.test_records)
+
+
+def test_parent_trials_do_not_restore_removed_descendants():
+    seen = []
+
+    def oracle(candidate):
+        seen.append(candidate)
+        return candidate in ([[1, 2], 3], [[2], 3], [[1, 2]])
+
+    result = HDDDDMinLocDebugger(oracle=oracle).reduce([[1, 2], 3])
+
+    assert [[2]] in seen
+    assert [[1, 2]] not in seen
+    assert result.minimal_failing_input == [[2], 3]

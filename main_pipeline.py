@@ -409,8 +409,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     parser.add_argument(
         "--results-dir",
-        default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "benchmark_results"),
-        help="Directory for all-bugs execution records and analytical reports.",
+        default=None,
+        help="New execution and reports directory. Fresh runs default to a timestamped directory under benchmark_results.",
     )
     parser.add_argument(
         "--partitions",
@@ -426,7 +426,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         type=float,
         default=15 * 60,
         help=(
-            "DDMin-LOC wall-clock limit per bug in seconds; default 900 "
+            "Wall-clock limit for each Experiment 2 approach per bug in seconds; default 900 "
             "matches the paper's 15-minute evaluation budget."
         ),
     )
@@ -435,6 +435,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         action="store_true",
         help="Regenerate reports from existing JSONL records without rerunning HDD.",
     )
+    parser.add_argument("--resume", action="store_true", help="Continue an interrupted benchmark in its existing results directory.")
     parser.add_argument("--buggy-program", default=None, help="Path to the buggy program for the local Python pipeline.")
     parser.add_argument("--fixed-program", default=None, help="Path to the fixed program for the local Python pipeline.")
     parser.add_argument("--black2-seed-file", default=None, help="Path to a Black2 source file to reduce inside BugsInPy.")
@@ -504,7 +505,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             timeout=args.case_timeout,
             ddmin_time_limit_seconds=args.ddmin_time_limit,
             reuse_execution_records=args.reuse_execution_records,
+            resume=args.resume,
         )
+        if not args.reuse_execution_records and case_keys is None and partitions is None:
+            from experiment_reports import generate
+
+            generate(output, output)
         print(f"Wrote all-bugs HDD-LOC reports to {output}")
         return 0
 

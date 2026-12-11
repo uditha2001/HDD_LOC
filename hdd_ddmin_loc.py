@@ -53,10 +53,14 @@ class _SiblingSetOracle:
         # Historical DDMIN-LOC convention: True means PASS/non-interesting;
         # False means the failure remains. HDD's internal oracle uses the
         # inverse convention, so invert exactly once at this boundary.
-        return not self._debugger._run_container_test(
-            self._children_by_id,
-            self._all_ids,
-            keep_ids,
+        dropped_ids = set(self._all_ids).difference(keep_ids)
+        trial_active = self._debugger.active_ids.copy()
+        for child_id in dropped_ids:
+            trial_active.difference_update(self._debugger._subtree_ids[child_id])
+        return not self._debugger._run_test(
+            trial_active,
+            trial_node_id=keep_ids[0] if len(keep_ids) == 1 else None,
+            trial_depth=self._children_by_id[self._all_ids[0]].depth,
         )
 
 

@@ -50,6 +50,30 @@ class _DDMinTimeLimitReached(Exception):
     """Internal control-flow exception for the experiment time budget."""
 
 
+@dataclass(frozen=True)
+class ReductionDeadline:
+    """Share one wall-clock policy while preserving completed observations."""
+
+    limit_seconds: float
+    started: float
+
+    @property
+    def expired(self) -> bool:
+        return time.perf_counter() - self.started >= self.limit_seconds
+
+    def wrap(self, evaluator):
+        def evaluate(candidate):
+            remaining = self.limit_seconds - (time.perf_counter() - self.started)
+            if remaining <= 0:
+                raise _DDMinTimeLimitReached
+            # Limit only the evaluation so a timeout cannot interrupt the
+            # subsequent commit of an observation or its structural trial.
+            with _wall_clock_limit(remaining):
+                return evaluator(candidate)
+
+        return evaluate
+
+
 @contextmanager
 def _wall_clock_limit(seconds: float | None):
     """Interrupt DDMin at its experiment wall-clock limit on Unix.
@@ -156,16 +180,24 @@ def run_original_ddmin_loc(
     evaluator: Callable[[str], CandidateEvaluation],
     *,
     time_limit_seconds: float | None = None,
+    deadline: ReductionDeadline | None = None,
 ) -> tuple[DDMinLOCResult, Tuple[ExecutionRecord, ...]]:
     """Run the unmodified DDMIN-LOC character reducer with unit evidence."""
 
+    if time_limit_seconds is not None:
+        if time_limit_seconds <= 0 or deadline is not None:
+            raise ValueError("Specify one positive DDMin-LOC time limit")
+        deadline = ReductionDeadline(time_limit_seconds, time.perf_counter())
+    if deadline is not None:
+        evaluator = deadline.wrap(evaluator)
     module = _load_original_ddmin_module()
     oracle = _OracleBridge(evaluator)
     reducer = module.DeltaMinimize("bugsinpy_case", oracle, False)
     timed_out = False
     try:
-        with _wall_clock_limit(time_limit_seconds):
-            minimal, passing, failing = reducer.find_minimize_input(failing_input)
+        minimal, passing, failing = reducer.find_minimize_input(failing_input)
+        if deadline is not None and deadline.expired:
+            raise _DDMinTimeLimitReached
     except _DDMinTimeLimitReached:
         timed_out = True
         passing = tuple(
@@ -187,7 +219,7 @@ def run_original_ddmin_loc(
             passing_inputs=tuple(passing),
             failing_inputs=tuple(failing),
             timed_out=timed_out,
-            time_limit_seconds=time_limit_seconds,
+            time_limit_seconds=deadline.limit_seconds if deadline is not None else None,
         ),
         _execution_records(oracle.observations),
     )

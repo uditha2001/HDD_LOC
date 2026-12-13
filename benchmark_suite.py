@@ -8,30 +8,30 @@ import statistics
 import subprocess
 import time
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable, Optional, Sequence
 
 from benchmark_cases import CASES_BY_KEY, SELECTED_CASES, BenchmarkCase
-from benchmark_visualization import generate_benchmark_graphs
-from ddmin_loc_adapter import run_original_ddmin_loc
+from ddmin_loc_adapter import ReductionDeadline, _DDMinTimeLimitReached, run_original_ddmin_loc
 from execution_records import (
     ExecutionRecord,
     Outcome,
     RecordingOracle,
     SourceLocation,
     build_execution_records,
-    read_execution_records_jsonl,
     write_execution_records_jsonl,
 )
 from ground_truth import deleted_buggy_lines, executable_ground_truth
 from hdd_algorithm import HierarchicalDeltaDebugger as WeightedHDD
-from hdd_baseline import HierarchicalDeltaDebugger as BaselineHDD
+from hdd_baseline import HDDResult, HierarchicalDeltaDebugger as BaselineHDD
 from hdd_ddmin_loc import HDDDDMinLocDebugger
-from passive_pipeline import DEFAULT_EXECUTION_BUDGETS, PassiveAnalysis, analyze_execution_records
+from passive_pipeline import DEFAULT_EXECUTION_BUDGETS, analyze_execution_records
 
 
 PARTITIONS = ("baseline_hdd", "weighted_hdd", "ddmin_loc", "hdd_ddmin_loc")
 DEFAULT_DDMIN_TIME_LIMIT_SECONDS = 15 * 60
+TIMED_PARTITIONS = ("ddmin_loc", "hdd_ddmin_loc")
 
 
 @dataclass(frozen=True)
@@ -138,32 +138,39 @@ def _collect_records(
     ddmin_time_limit_seconds: float,
 ):
     runtime = case.build_runtime(timeout=timeout)
+    started = time.perf_counter()
+    deadline = ReductionDeadline(ddmin_time_limit_seconds, started) if partition in TIMED_PARTITIONS else None
     if partition == "ddmin_loc":
-        return run_original_ddmin_loc(
+        result, records = run_original_ddmin_loc(
             runtime.serializer(runtime.structured_input),
             runtime.serialized_evaluator,
-            time_limit_seconds=ddmin_time_limit_seconds,
+            deadline=deadline,
         )
-
-    oracle = RecordingOracle(runtime.evaluator, serializer=runtime.serializer)
-    if partition == "baseline_hdd":
-        debugger = BaselineHDD(oracle=oracle)
-    elif partition == "weighted_hdd":
-        debugger = WeightedHDD(oracle=oracle, weighting="subtree_size")
-    elif partition == "hdd_ddmin_loc":
-        debugger = HDDDDMinLocDebugger(oracle=oracle)
+        elapsed = time.perf_counter() - started
+        timed_out = result.timed_out
+        verify = runtime.serialized_evaluator
     else:
-        raise ValueError(f"unknown HDD partition: {partition}")
-    result = debugger.reduce(runtime.structured_input)
-    records = build_execution_records(result, oracle.observations)
-    return result, records
-
-
-def _method_rankings(analysis: PassiveAnalysis):
-    return (
-        ("raw_sbfl", analysis.raw_ranking),
-        ("deduplicated_raw_sbfl", analysis.deduplicated_raw_ranking),
-    )
+        evaluator = deadline.wrap(runtime.evaluator) if deadline else runtime.evaluator
+        oracle = RecordingOracle(evaluator, serializer=runtime.serializer)
+        if partition == "baseline_hdd":
+            debugger = BaselineHDD(oracle=oracle)
+        elif partition == "weighted_hdd":
+            debugger = WeightedHDD(oracle=oracle, weighting="subtree_size")
+        elif partition == "hdd_ddmin_loc":
+            debugger = HDDDDMinLocDebugger(oracle=oracle)
+        else:
+            raise ValueError(f"unknown HDD partition: {partition}")
+        timed_out = False
+        try:
+            result = debugger.reduce(runtime.structured_input)
+            timed_out = deadline is not None and deadline.expired
+        except _DDMinTimeLimitReached:
+            timed_out = True
+            result = HDDResult(None, tuple(debugger._records), {})
+        elapsed = time.perf_counter() - started
+        records = build_execution_records(result, oracle.observations)
+        verify = runtime.evaluator
+    return result, records, timed_out, elapsed, verify
 
 
 METRIC_FIELDS = [
@@ -228,6 +235,8 @@ STATUS_FIELDS = [
     "invalid",
     "minimal_input",
     "runtime_seconds",
+    "reduction_seconds",
+    "verification_outcome",
 ]
 
 
@@ -288,6 +297,45 @@ def _write_aggregate_report(metric_path: Path, output_path: Path) -> None:
             )
 
 
+def _resume_checkpoint(output: Path, scheduled: set[tuple[str, str]]) -> set[tuple[str, str]]:
+    """Recover committed pairs and set aside evidence from an interrupted attempt."""
+
+    finished = set()
+    with (output / "all_bugs_status.csv").open(newline="", encoding="utf-8") as stream:
+        for row in csv.DictReader(stream, strict=True):
+            key = (row["case"], row["partition"])
+            if key in finished or key not in scheduled or row["status"] not in {"COMPLETED", "TIME_LIMIT", "ERROR"}:
+                raise ValueError(f"Invalid checkpoint status for {key}")
+            if row["verification_outcome"] is None:
+                raise ValueError(f"Incomplete checkpoint status for {key}")
+            finished.add(key)
+
+    # Status is flushed after metrics and rankings. Discard derived rows for
+    # unfinished pairs while preserving any JSONL evidence from that attempt.
+    for name in ("all_bugs_metrics.csv", "all_bugs_rankings.csv"):
+        path = output / name
+        with path.open(newline="", encoding="utf-8") as stream:
+            reader = csv.DictReader(stream)
+            fields = reader.fieldnames
+            saved = list(reader)
+        kept = [row for row in saved if (row["case"], row["partition"]) in finished]
+        if len(kept) != len(saved):
+            temporary = path.with_suffix(".resume.tmp")
+            with temporary.open("w", newline="", encoding="utf-8") as stream:
+                writer = csv.DictWriter(stream, fieldnames=fields)
+                writer.writeheader()
+                writer.writerows(kept)
+            temporary.replace(path)
+
+    for case_key, partition in sorted(scheduled - finished):
+        path = output / "execution_records" / f"{case_key}__{partition}.jsonl"
+        if path.exists():
+            saved_attempts = output / "interrupted_attempts"
+            saved_attempts.mkdir(exist_ok=True)
+            path.rename(saved_attempts / f"{path.stem}__{time.time_ns()}.jsonl")
+    return finished
+
+
 def run_selected_benchmarks(
     *,
     case_keys: Optional[Sequence[str]] = None,
@@ -299,6 +347,7 @@ def run_selected_benchmarks(
     ddmin_time_limit_seconds: float = DEFAULT_DDMIN_TIME_LIMIT_SECONDS,
     ranking_limit: int = 100,
     reuse_execution_records: bool = False,
+    resume: bool = False,
 ) -> Path:
     """Execute all configured cases and preserve records plus CSV reports."""
 
@@ -321,12 +370,21 @@ def run_selected_benchmarks(
     if ddmin_time_limit_seconds <= 0:
         raise ValueError("DDMin-LOC time limit must be positive")
 
+    if resume and (results_dir is None or reuse_execution_records):
+        raise ValueError("Resuming requires the existing results directory and fresh execution")
+
     if not reuse_execution_records:
         ensure_bugsinpy_container()
 
     if results_dir is None:
-        results_dir = Path(__file__).resolve().parent / "benchmark_results"
+        archive = Path(__file__).resolve().parent / "benchmark_results"
+        results_dir = archive if reuse_execution_records else archive / datetime.now().strftime("rerun_%Y%m%d_%H%M%S")
     output = Path(results_dir)
+    if reuse_execution_records:
+        from experiment_reports import generate
+
+        generate(output, output)
+        return output
     output.mkdir(parents=True, exist_ok=True)
     records_dir = output / "execution_records"
     records_dir.mkdir(parents=True, exist_ok=True)
@@ -335,62 +393,74 @@ def run_selected_benchmarks(
     ranking_path = output / "all_bugs_rankings.csv"
     status_path = output / "all_bugs_status.csv"
     config_path = output / "run_config.json"
-    config_path.write_text(
-        json.dumps(
-            {
-                "cases": [case.key for case in cases],
-                "partitions": list(selected_partitions),
-                "budgets": ["full" if budget is None else budget for budget in budgets],
-                "formulas": list(formulas),
-                "ddmin_time_limit_seconds": ddmin_time_limit_seconds,
-                "ground_truth_usage": "evaluation only after ranking",
-            },
-            indent=2,
-            sort_keys=True,
-        )
-        + "\n",
-        encoding="utf-8",
-    )
+    config = {
+        "cases": [case.key for case in cases],
+        "partitions": list(selected_partitions),
+        "budgets": ["full" if budget is None else budget for budget in budgets],
+        "formulas": list(formulas),
+        "ddmin_time_limit_seconds": ddmin_time_limit_seconds,
+        "wall_clock_limited_partitions": list(TIMED_PARTITIONS),
+        "candidate_timeout_seconds": timeout,
+        "evidence_mode": "raw_sbfl",
+        "verification": "Re-evaluate completed outputs outside the reduction deadline and SBFL evidence",
+        "ground_truth_usage": "evaluation only after ranking",
+    }
+    finished = set()
+    if resume:
+        if json.loads(config_path.read_text(encoding="utf-8")) != config:
+            raise ValueError("Resume configuration differs from the saved run")
+        scheduled = {(case.key, partition) for case in cases for partition in selected_partitions}
+        finished = _resume_checkpoint(output, scheduled)
+        print(f"Resuming {output}: {len(finished)} of {len(scheduled)} runs recorded")
+    else:
+        if any(path.exists() for path in (metric_path, ranking_path, status_path, config_path)):
+            raise FileExistsError(f"Choose a new results directory to preserve this benchmark: {output}")
+        with config_path.open("x", encoding="utf-8") as stream:
+            json.dump(config, stream, indent=2, sort_keys=True)
+            stream.write("\n")
 
+    mode = "a" if resume else "w"
     with (
-        metric_path.open("w", newline="", encoding="utf-8") as metric_stream,
-        ranking_path.open("w", newline="", encoding="utf-8") as ranking_stream,
-        status_path.open("w", newline="", encoding="utf-8") as status_stream,
+        metric_path.open(mode, newline="", encoding="utf-8") as metric_stream,
+        ranking_path.open(mode, newline="", encoding="utf-8") as ranking_stream,
+        status_path.open(mode, newline="", encoding="utf-8") as status_stream,
     ):
-        metric_writer = csv.DictWriter(metric_stream, fieldnames=METRIC_FIELDS)
+        raw_metric_fields = [field for field in METRIC_FIELDS if field != "deduplicated_evidence_count"]
+        metric_writer = csv.DictWriter(metric_stream, fieldnames=raw_metric_fields)
         ranking_writer = csv.DictWriter(ranking_stream, fieldnames=RANKING_FIELDS)
         status_writer = csv.DictWriter(status_stream, fieldnames=STATUS_FIELDS)
-        metric_writer.writeheader()
-        ranking_writer.writeheader()
-        status_writer.writeheader()
+        if not resume:
+            metric_writer.writeheader()
+            ranking_writer.writeheader()
+            status_writer.writeheader()
 
         for case in cases:
             for partition in selected_partitions:
+                if (case.key, partition) in finished:
+                    continue
                 started = time.perf_counter()
                 try:
                     record_path = records_dir / f"{case.key}__{partition}.jsonl"
-                    if reuse_execution_records and record_path.exists():
-                        result = None
-                        records = read_execution_records_jsonl(record_path)
-                    else:
-                        result, records = _collect_records(
-                            case,
-                            partition,
-                            timeout,
-                            ddmin_time_limit_seconds,
-                        )
-                    if not records or records[0].outcome is not Outcome.FAIL:
+                    result, records, timed_out, reduction_seconds, verify = _collect_records(
+                        case, partition, timeout, ddmin_time_limit_seconds
+                    )
+                    write_execution_records_jsonl(records, record_path)
+                    if (not records and not timed_out) or (records and records[0].outcome is not Outcome.FAIL):
                         first = records[0].outcome.value if records else "NO_EXECUTION"
                         raise RuntimeError(f"seed did not reproduce semantic bug: {first}")
-                    write_execution_records_jsonl(
-                        records, record_path
-                    )
+                    verification_outcome = ""
+                    if not timed_out:
+                        try:
+                            verification_outcome = verify(result.minimal_failing_input).outcome.value
+                        except Exception as exc:
+                            verification_outcome = f"ERROR: {type(exc).__name__}: {exc}"
                     weighting = "inverse_hdd" if partition == "weighted_hdd" else "unit"
                     analyses = analyze_execution_records(
                         records,
                         formulas=formulas,
-                        budgets=budgets,
+                        budgets=budgets if partition in TIMED_PARTITIONS else (None,),
                         evidence_weighting=weighting,
+                        include_deduplicated=False,
                     )
 
                     # Ground truth is intentionally loaded only after all
@@ -400,7 +470,7 @@ def run_selected_benchmarks(
                     )
                     for analysis in analyses:
                         budget_label = "full" if analysis.budget is None else analysis.budget
-                        for method, ranking in _method_rankings(analysis):
+                        for method, ranking in (("raw_sbfl", analysis.raw_ranking),):
                             metrics = ranking_metrics(ranking, faulty_locations)
                             metric_writer.writerow(
                                 {
@@ -416,7 +486,6 @@ def run_selected_benchmarks(
                                     "executions_available": len(records),
                                     "executions_in_budget": analysis.original_execution_count,
                                     "raw_evidence_count": analysis.raw_evidence_count,
-                                    "deduplicated_evidence_count": analysis.deduplicated_evidence_count,
                                     "ranked_lines": len(ranking),
                                     "faulty_line_covered": metrics.faulty_line_covered,
                                     "fault_rank": metrics.deterministic_rank,
@@ -460,7 +529,6 @@ def run_selected_benchmarks(
                     counts = {outcome: 0 for outcome in Outcome}
                     for record in records:
                         counts[record.outcome] += 1
-                    timed_out = bool(getattr(result, "timed_out", False))
                     status_writer.writerow(
                         {
                             "case": case.key,
@@ -472,11 +540,12 @@ def run_selected_benchmarks(
                             "partition": partition,
                             "status": "TIME_LIMIT" if timed_out else "COMPLETED",
                             "message": (
-                                "DDMin-LOC reached its "
+                                "Reduction reached its "
                                 f"{ddmin_time_limit_seconds:g}-second wall-clock limit; "
                                 "metrics use all completed candidate executions"
                                 if timed_out
-                                else ""
+                                else "" if verification_outcome == "FAIL"
+                                else f"Returned input verification: {verification_outcome}"
                             ),
                             "executions": len(records),
                             "fail": counts[Outcome.FAIL],
@@ -484,9 +553,11 @@ def run_selected_benchmarks(
                             "invalid": counts[Outcome.INVALID],
                             "minimal_input": (
                                 repr(result.minimal_failing_input)
-                                if result is not None else "reused execution records"
+                                if not timed_out else ""
                             ),
                             "runtime_seconds": time.perf_counter() - started,
+                            "reduction_seconds": reduction_seconds,
+                            "verification_outcome": verification_outcome,
                         }
                     )
                     metric_stream.flush()
@@ -517,7 +588,4 @@ def run_selected_benchmarks(
                     status_stream.flush()
                     print(f"[{case.key}] {partition}: ERROR: {exc}")
 
-    _write_aggregate_report(metric_path, output / "aggregate_metrics.csv")
-    generated_graphs = generate_benchmark_graphs(output)
-    print(f"Generated {len(generated_graphs)} graph files in {output / 'graphs'}")
     return output

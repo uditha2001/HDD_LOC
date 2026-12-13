@@ -1,76 +1,81 @@
 # HDD-LOC BugsInPy benchmark suite
 
-Run the complete configured suite from this directory with:
+
+## Thesis experiment reports
+
+Regenerate the two experiments from the saved benchmark records with:
 
 ```bash
-python3 main_pipeline.py
+python3 experiment_reports.py
 ```
 
-The command runs every case in `benchmark_cases.py` with four minimizers:
+Run this command from the `HDD_LOC` directory. It reads the archived status,
+per-bug metrics, and JSONL execution records, recomputes Raw statement-level
+SBFL, and checks the recomputed metrics against the archive. The command does
+not execute BugsInPy candidates or rewrite the source records.
 
-- `baseline_hdd`: non-weighted, count-based HDD partitioning and unit spectrum evidence.
-- `weighted_hdd`: parser-preserving, level-based WDD for Python source inputs.
-  It partitions AST statement nodes by lexical token count and emits `1 / weight`
-  spectrum evidence. The older generic subtree-size reducer is retained only for
-  structured non-source inputs and legacy experiments.
-- `ddmin_loc`: the original sibling DDMIN-LOC character-level reducer with
-  unit spectrum evidence. Structured seeds are serialized before DDMIN and
-  candidates are decoded by the existing semantic adapters.
-- `hdd_ddmin_loc`: baseline HDD tree traversal with the original DDMIN-LOC
-  core minimizing each active sibling set. It retains baseline HDD's unit
-  spectrum evidence and does not use WDD weights.
+- `benchmark_results/experiment_1_hdd_comparison/` compares Standard HDD
+  and Weighted HDD. It reports scheduled and paired execution totals and
+  full-budget localization for the 11 shared cases. The Weighted HDD error
+  on `youtube-dl_2` remains in the scheduled results.
+- `benchmark_results/experiment_2_ddmin_loc_comparison/` compares DDMIN-LOC
+  (statement-level) and HDD + DDMIN-LOC on all 12 paired cases. The proposed
+  reducer uses Standard HDD. This experiment includes budget analysis and
+  retains the available executions from the six time-limited baseline runs.
+- `benchmark_results/combined_summary/` contains the four-approach run summary
+  and the evaluation methodology.
 
-All four runs are analyzed at execution budgets 5, 10, 20, 30, 50, and full with
-raw SBFL and deduplicated raw SBFL. The available formulas are Ochiai, Jaccard,
-Tarantula, and DStar.
+Each experiment has 300-DPI PNG and PDF figures, and CSV and Markdown tables.
+Inspect@K tables use the full budget and bold the leading values, including
+ties. The shared scoring formulas are Ochiai, Jaccard, Tarantula, and DStar².
+Weighted HDD retains its original structural evidence weights. The archived
+timers do not isolate reduction time, so the reports omit runtime comparisons.
 
-Outputs are written under `benchmark_results/`:
+For another archive, pass its directory as the first argument. Use
+`--output DIRECTORY` to place the reports elsewhere.
 
-- `all_bugs_status.csv`: execution counts and PASS/FAIL/INVALID balance.
-- `all_bugs_metrics.csv`: per-case rank, tie-aware EXAM score, and Inspect@k.
-- `aggregate_metrics.csv`: mean/median EXAM and Inspect@k rates across cases.
-- `all_bugs_rankings.csv`: top-ranked and ground-truth lines with raw spectra.
-- `execution_records/*.jsonl`: every original HDD/DDMin execution before deduplication.
-- `run_config.json`: partitions, budgets, formulas, and cases.
-- `graphs/*.png` and `graphs/*.pdf`: automatically generated comparison figures.
+## Fresh benchmark runs
 
-The generated figures include mean EXAM Score and median tie-aware fault rank
-over execution budgets, full-budget Inspect@K rates, EXAM distributions,
-per-bug Ochiai heatmaps, and PASS/FAIL/INVALID balance. `TIME_LIMIT` DDMin runs
-are visibly noted and use only candidates completed before the cutoff. Aggregate
-plots compare only cases present for every displayed approach, preventing a
-missing run from making one approach appear artificially better.
-
-To regenerate graphs from existing CSV reports without rerunning any candidate:
+From the `HDD_LOC` directory, launch a fresh benchmark with:
 
 ```bash
-python3 benchmark_visualization.py benchmark_results
+python3 main_pipeline.py --results-dir benchmark_results/my_new_run
 ```
 
-Use `--reuse-execution-records` to regenerate analytical reports from the
-preserved JSONL data without rerunning Docker candidates. Use `--cases` for a
-comma-separated subset, for example:
+The default runs all 12 cases with all four approaches. When no destination
+is supplied, a timestamped directory under `benchmark_results/` is used.
+An existing benchmark directory is protected from overwrites. The runner
+uses the existing `bugsinpy_bg` container and saves chronological JSONL
+records, status, per-case Raw SBFL metrics, and ranked lines. The full suite
+exports the curated experiment reports. To regenerate them independently:
 
 ```bash
-python3 main_pipeline.py --cases black_2,youtube-dl_2
+python3 experiment_reports.py benchmark_results/my_new_run
 ```
 
-Use `--partitions` to run or regenerate a specific comparison subset, for
-example `--partitions baseline_hdd,weighted_hdd` or `--partitions ddmin_loc`.
-The original character-level DDMIN can require far more executions than HDD
-for long structured serializations, particularly XML.
+If an interrupted process has exited, repeat its benchmark command with
+`--resume` and the same results directory and options. Committed runs are
+kept. Uncommitted derived rows are rebuilt, and any JSONL from an
+interrupted attempt is saved under `interrupted_attempts/`.
 
-DDMin-LOC follows the paper's evaluation protocol and has a 15-minute
-(900-second) wall-clock limit per bug. If it reaches that limit, all candidate
-executions completed before the cutoff are retained and used for SBFL, and the
-case is marked `TIME_LIMIT` in `all_bugs_status.csv`. The original DDMin
-algorithm is not modified to implement this experiment-level limit. For an
-explicit alternative experiment, use `--ddmin-time-limit SECONDS`.
+Fresh runs apply the same default 900-second reduction cutoff to DDMIN-LOC
+(statement-level) and HDD + DDMIN-LOC. Fetching a new candidate after the
+deadline is prevented, and an interrupted candidate is excluded from the
+recorded prefix. Use `--ddmin-time-limit SECONDS` to set the cutoff for both.
+The status CSV records reduction seconds separately from full harness time.
+Completed runs also re-evaluate the returned input. This check is kept
+outside the deadline and the candidate evidence. Runtime figures distinguish
+completion times from time-limited observations.
 
-The suite uses the actual BugsInPy patches as authoritative ground truth. A
-changed continuation line in a multi-line Python statement is mapped
-statically to the executable statement line recorded by coverage. This mapping
-happens only after candidate generation and ranking.
+For a smaller collection run, select `--cases` and/or `--partitions`.
+Use `experiment_reports.py` for report regeneration. Fresh collections use
+Raw SBFL and the shared published formulas. Standard and Weighted HDD use
+only the Full budget. Experiment 2 uses budgets 5, 10, 20, 30, 50, and Full.
+
+The older four-approach plots and deduplicated tables are historical
+artifacts. The curated report command does not generate them. The
+`benchmark_visualization.py` script remains available for inspecting an
+older archive.
 
 For direct Black2 source reduction, pass `--black2-seed-file PATH`. That path
 uses `PythonParserWeightedDeltaDebugger`, so every candidate is serialized from
